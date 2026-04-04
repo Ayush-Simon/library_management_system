@@ -1,4 +1,4 @@
-#Library Management Sytem (Library ERP System)
+# Library Management Sytem (Library ERP System)
 A full-stack library management system featuring role-based authentication, an encrypted database, and a librarian procurement console.
 
 ## Tech Stack
