@@ -7,16 +7,20 @@ const app = express();
 const cors = require('cors'); // Add this line
 app.use(cors());              // Add this line to unlock the door
 app.use(express.json());
-// 1. Set up the Database Connection
-const db = mysql.createConnection({
-    host: 'localhost',
-    user: 'root',
+app.get('/', (req, res) => res.sendFile('index.html', {root: __dirname}));
+app.use('/api', (req, res, next) => {
+    if (!process.env.DB_PASSWORD) return res.status(503).json({error: 'Database unavailable in preview'});
+    next();
+});
+const db = process.env.DB_PASSWORD && mysql.createConnection({
+    host: process.env.DB_HOST || 'localhost',
+    user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD, // <-- The vault key!
-    database: 'college_library'
+    database: process.env.DB_NAME || 'college_library'
 });
 
 // 2. Connect to the Database
-db.connect((err) => {
+if (process.env.DB_PASSWORD) db.connect((err) => {
     if (err) {
         console.error('Error connecting to the database:', err);
         return;
@@ -82,7 +86,7 @@ app.post('/api/student/borrow', (req, res) => {
     });
 });
 // 4. Start the server
-const PORT = 5001;
+const PORT = process.env.PORT || 5001;
 // POST route to return a book and calculate fines
 app.post('/api/transactions/return', (req, res) => {
     const { copy_id } = req.body;
@@ -377,6 +381,7 @@ app.put('/api/admin/user-role', (req, res) => {
         res.json({message: 'User access level updated!'});
     });
 });
-app.listen(PORT, () => {
+module.exports = app;
+if (require.main === module) app.listen(PORT, () => {
     console.log(`🚀 Library Backend Server running on http://localhost:${PORT}`);
 });
