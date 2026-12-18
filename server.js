@@ -1,388 +1,411 @@
-const bcrypt = require('bcrypt');
-require('dotenv').config();
-const express = require('express');
-const mysql = require('mysql2');
-
+require("dotenv").config({ quiet: true });
+const express = require("express"),
+  bcrypt = require("bcrypt"),
+  crypto = require("node:crypto");
+const {
+  configured,
+  connect,
+  examples,
+  query,
+  transaction,
+} = require("./database");
 const app = express();
-const catalogue = require('./catalogue');
-const cors = require('cors'); // Add this line
-app.use(cors());              // Add this line to unlock the door
-app.use(express.json());
-app.get('/', (req, res) => res.type('html').send(catalogue));
-app.use('/api', (req, res, next) => {
-    if (!process.env.DB_PASSWORD) return res.status(503).json({error: 'Database unavailable in preview'});
-    next();
+const live =
+  Boolean(process.env.VERCEL) || process.env.NODE_ENV === "production";
+const cookie = live ? "__Host-library" : "library";
+const cookieOptions = {
+  httpOnly: true,
+  secure: live,
+  sameSite: "strict",
+  path: "/",
+};
+const hash = (value) => crypto.createHash("sha256").update(value).digest("hex");
+function check(ok, status = 400, message = "Check the form fields.") {
+  if (!ok) throw Object.assign(new Error(message), { publicStatus: status });
+}
+const string = (s, n) => {
+  check(typeof s === "string" && s.trim() && s.length <= n);
+  return s.trim();
+};
+const email = (s) => {
+  const v = string(s, 180).toLowerCase();
+  check(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v));
+  return v;
+};
+const id = (x) => {
+  check(Number.isSafeInteger(Number(x)) && Number(x) > 0);
+  return Number(x);
+};
+const role = (r) => {
+  check(["student", "librarian"].includes(r));
+  return r;
+};
+async function digest(p) {
+  check(
+    typeof p === "string" &&
+      p.trim() === p &&
+      p.length >= 12 &&
+      Buffer.byteLength(p) <= 72,
+    400,
+    "Use at least 12 characters and at most 72 bytes.",
+  );
+  return bcrypt.hash(p, 12);
+}
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.set({
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy":
+      "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+  });
+  next();
 });
-const db = process.env.DB_PASSWORD && mysql.createConnection({
-    host: process.env.DB_HOST || 'localhost',
-    user: process.env.DB_USER || 'root',
-    password: process.env.DB_PASSWORD, // <-- The vault key!
-    database: process.env.DB_NAME || 'college_library'
+app.get("/", (_, res) => res.type("html").send(require("./catalogue")));
+app.get("/style.css", (_, res) => res.type("css").send(require("./styles")));
+app.get("/client.js", (_, res) =>
+  res.type("js").send("(" + require("./client").toString() + ")()"),
+);
+app.use(express.json({ limit: "8kb" }));
+app.use("/api", async (req, res, next) => {
+  if (req.method !== "GET") {
+    check(
+      req.is("application/json") &&
+        req.get("X-Library") === "1" &&
+        (!req.get("origin") ||
+          req.get("origin") ===
+            (live ? "https" : "http") + "://" + req.get("host")),
+      403,
+      "Request denied.",
+    );
+    check(req.body && typeof req.body === "object" && !Array.isArray(req.body));
+  }
+  if (!configured) {
+    if (req.method === "GET" && req.path === "/books")
+      return res.json(
+        examples.filter((b) =>
+          [b.title, b.author, b.subject]
+            .join(" ")
+            .toLowerCase()
+            .includes(String(req.query.search || "").toLowerCase()),
+        ),
+      );
+    if (req.method === "GET" && req.path === "/me")
+      return res.json({ preview: true });
+    return res.status(503).json({ error: "Database setup pending." });
+  }
+  await connect();
+  const token = (req.headers.cookie || "")
+    .split(/;\s*/)
+    .find((c) => c.startsWith(cookie + "="))
+    ?.slice(cookie.length + 1);
+  if (token) {
+    req.token = hash(token);
+    [req.user] = await query(
+      "SELECT m.id,m.name,m.email,m.role FROM members m JOIN sessions s ON s.member=m.id WHERE s.token=? AND s.expires>UTC_TIMESTAMP()",
+      [req.token],
+    );
+  }
+  next();
 });
-
-// 2. Connect to the Database
-if (process.env.DB_PASSWORD) db.connect((err) => {
-    if (err) {
-        console.error('Error connecting to the database:', err);
-        return;
-    }
-    console.log('✅ Successfully connected to MySQL Database!');
+app.get("/api/me", (req, res) => res.json({ user: req.user || null }));
+app.get("/api/books", async (req, res) => {
+  const pattern = "%" + String(req.query.search || "").slice(0, 100) + "%";
+  const offset = (Math.min(10000, id(req.query.page || 1)) - 1) * 20;
+  res.json(
+    await query(
+      "SELECT t.*,COUNT(c.id) total,COUNT(c.id)-COUNT(l.id) available FROM titles t LEFT JOIN copies c ON c.book=t.id AND c.retired=0 LEFT JOIN loans l ON l.active_copy=c.id WHERE t.title LIKE ? OR t.author LIKE ? OR t.subject LIKE ? GROUP BY t.id ORDER BY t.title,t.id LIMIT 20 OFFSET " +
+        offset,
+      [pattern, pattern, pattern],
+    ),
+  );
 });
-
-// 1. ADVANCED GET ROUTE: Fetches books WITH dynamic inventory stats
-// POST route to fetch books (Now with Pagination & Search!)
-// GET route to fetch books (Pagination, Search & Sorting!)
-app.get('/api/books', (req, res) => {
-    const page = parseInt(req.query.page) || 1;
-    const search = req.query.search || '';
-    const limit = 20;
-    const offset = (page - 1) * limit;
-
-    let sql = `SELECT * FROM Books`;
-    let params = [];
-
-    // Filter by search or category
-    if (search && search !== 'All') {
-        sql += ` WHERE title LIKE ? OR author LIKE ? OR subject LIKE ?`;
-        const searchPattern = `%${search}%`;
-        params.push(searchPattern, searchPattern, searchPattern);
-    }
-
-    // 🚀 THE FIX: Force the database to alphabetize everything before sending!
-    sql += ` ORDER BY title ASC`;
-    
-    // Apply pagination
-    sql += ` LIMIT ${limit} OFFSET ${offset}`;
-
-    db.query(sql, params, (err, results) => {
-        if (err) {
-            console.error("Database Error:", err);
-            return res.status(500).json({ error: 'Database error' });
-        }
-        res.json(results);
-    });
+app.post("/api/login", async (req, res) => {
+  const address = email(req.body.email),
+    p = req.body.password;
+  check(typeof p === "string" && p.length > 0 && Buffer.byteLength(p) <= 72);
+  await query("DELETE FROM attempts WHERE expires<=UTC_TIMESTAMP()");
+  await query("DELETE FROM sessions WHERE expires<=UTC_TIMESTAMP()");
+  const ip = process.env.VERCEL
+    ? req.get("x-vercel-forwarded-for") || req.ip
+    : req.ip;
+  for (const [value, max] of [
+    [address, 8],
+    [ip, 40],
+  ]) {
+    const key = hash(value);
+    await query(
+      "INSERT INTO attempts(bucket,expires) VALUES (?,UTC_TIMESTAMP()+INTERVAL 10 MINUTE) ON DUPLICATE KEY UPDATE hits=hits+1",
+      [key],
+    );
+    check(
+      (await query("SELECT hits FROM attempts WHERE bucket=?", [key]))[0]
+        .hits <= max,
+      429,
+      "Try again in 10 minutes.",
+    );
+  }
+  const [m] = await query("SELECT * FROM members WHERE email=?", [address]);
+  const valid = await bcrypt.compare(
+    req.body.password,
+    m?.digest || "$2b$12$" + "a".repeat(53),
+  );
+  check(m && valid, 401, "Invalid email or password.");
+  const token = crypto.randomBytes(32).toString("hex");
+  await query("DELETE FROM attempts WHERE bucket=?", [hash(address)]);
+  await query(
+    "INSERT INTO sessions VALUES (?,?,UTC_TIMESTAMP()+INTERVAL 8 HOUR)",
+    [hash(token), m.id],
+  );
+  res
+    .cookie(cookie, token, { ...cookieOptions, maxAge: 28800000 })
+    .json({ ok: true });
 });
-// 2. BORROW ROUTE: Handles the Borrow Button click
-app.post('/api/student/borrow', (req, res) => {
-    const { book_id, user_id } = req.body;
-
-    // Find ONE physical copy of this book that is currently 'Available'
-    db.query(`SELECT copy_id FROM Inventory WHERE book_id = ? AND status = 'Available' LIMIT 1`, [book_id], (err, results) => {
-        if (err || results.length === 0) {
-            return res.status(400).json({ error: 'Sorry, no physical copies are currently available.' });
-        }
-        
-        const copy_id = results[0].copy_id;
-
-        // Issue that specific copy to the student
-        const insertQuery = `INSERT INTO Transactions (copy_id, user_id, issue_date, due_date) VALUES (?, ?, CURRENT_DATE, DATE_ADD(CURRENT_DATE, INTERVAL 14 DAY))`;
-        db.query(insertQuery, [copy_id, user_id], (err) => {
-            if (err) return res.status(500).json({ error: 'Error creating transaction' });
-
-            // Mark the physical copy as 'Issued' so nobody else can take it
-            db.query(`UPDATE Inventory SET status = 'Issued' WHERE copy_id = ?`, [copy_id], (err) => {
-                res.json({ message: 'Success! Book added to your borrowed list.' });
-            });
-        });
-    });
+app.use("/api", (req, res, next) => {
+  check(req.user, 401, "Sign in first.");
+  next();
 });
-// 4. Start the server
-const PORT = process.env.PORT || 5001;
-// POST route to return a book and calculate fines
-app.post('/api/transactions/return', (req, res) => {
-    const { copy_id } = req.body;
-
-    // Logic: Mark returned today, calculate ₹10 fine per day late
-    const returnQuery = `
-        UPDATE Transactions
-        SET return_date = CURRENT_DATE,
-            fine_amount = CASE 
-                WHEN CURRENT_DATE > due_date THEN DATEDIFF(CURRENT_DATE, due_date) * 10
-                ELSE 0 
-            END
-        WHERE copy_id = ? AND return_date IS NULL
-    `;
-
-    db.query(returnQuery, [copy_id], (err, results) => {
-        if (err) return res.status(500).send('Error processing return');
-
-        // Put the physical book back on the shelf
-        db.query(`UPDATE Inventory SET status = 'Available' WHERE copy_id = ?`, [copy_id], (err) => {
-            if (err) return res.status(500).send('Error updating inventory');
-            res.json({ message: `Success! Book ${copy_id} returned to the library.` });
-        });
-    });
+app.post("/api/logout", async (req, res) => {
+  await query("DELETE FROM sessions WHERE token=?", [req.token]);
+  res.clearCookie(cookie, cookieOptions).json({ ok: true });
 });
-// GET route for the Librarian "Overdue Report"
-app.get('/api/reports/overdue', (req, res) => {
-    const reportQuery = `
-        SELECT t.transaction_id, u.name, b.title, t.due_date, DATEDIFF(CURRENT_DATE, t.due_date) as days_late
-        FROM Transactions t
-        JOIN Users u ON t.user_id = u.user_id
-        JOIN Inventory i ON t.copy_id = i.copy_id
-        JOIN Books b ON i.book_id = b.book_id
-        WHERE t.return_date IS NULL AND t.due_date < CURRENT_DATE
-    `;
-
-    db.query(reportQuery, (err, results) => {
-        if (err) return res.status(500).send('Error fetching report');
-        res.json(results);
-    });
+app.put("/api/user/update", async (req, res) => {
+  const [m] = await query("SELECT digest FROM members WHERE id=?", [
+    req.user.id,
+  ]);
+  check(
+    await bcrypt.compare(string(req.body.current, 72), m.digest),
+    403,
+    "Check your current password.",
+  );
+  const password = await digest(req.body.password);
+  await transaction(async (q) => {
+    await q("UPDATE members SET digest=?,email=? WHERE id=?", [
+      password,
+      email(req.body.email),
+      req.user.id,
+    ]);
+    await q("DELETE FROM sessions WHERE member=?", [req.user.id]);
+  });
+  res.clearCookie(cookie, cookieOptions).json({ ok: true });
 });
-// POST route to add a brand new book to the catalog and inventory
-app.post('/api/books/add', (req, res) => {
-    const { title, author, isbn, subject, copy_id, location_tag, image_url, description } = req.body;
-    
-    // Use the provided image, or a default placeholder if they leave it blank
-    const finalImage = image_url || 'https://placehold.co/150x220?text=No+Cover';
-
-    const bookQuery = `INSERT INTO Books (title, author, isbn, subject, image_url, description) VALUES (?, ?, ?, ?, ?, ?)`;
-    db.query(bookQuery, [title, author, isbn, subject, finalImage, description], (err, result) => {
-        if (err) return res.status(500).json({ error: 'Error adding book (ISBN might already exist)' });
-
-        const newBookId = result.insertId; 
-        const inventoryQuery = `INSERT INTO Inventory (copy_id, book_id, status, location_tag) VALUES (?, ?, 'Available', ?)`;
-        
-        db.query(inventoryQuery, [copy_id, newBookId, location_tag], (err) => {
-            if (err) return res.status(500).json({ error: 'Error adding physical copy to inventory' });
-            res.json({ message: `Success! "${title}" added to the catalog.` });
-        });
-    });
+app.get("/api/messages", async (req, res) =>
+  res.json(
+    await query(
+      "SELECT message,sent FROM messages WHERE member=? ORDER BY id DESC LIMIT 30",
+      [req.user.id],
+    ),
+  ),
+);
+const loans =
+  "SELECT l.id,l.copy,l.due,l.borrowed,l.returned,l.member,t.title,m.name FROM loans l JOIN copies c ON c.id=l.copy JOIN titles t ON t.id=c.book JOIN members m ON m.id=l.member ";
+app.get(["/api/my-books", "/api/my-books/:id"], async (req, res) => {
+  check(
+    !req.params.id || id(req.params.id) === req.user.id,
+    403,
+    "Private account.",
+  );
+  res.json(
+    await query(
+      loans +
+        "WHERE l.member=? ORDER BY l.returned IS NULL DESC,l.id DESC LIMIT 100",
+      [req.user.id],
+    ),
+  );
 });
-// POST route for User Login
-// POST route for User Login (NOW WITH PASSWORD CHECK)
-// POST route for User Login (NOW WITH PASSWORD CHECK)
-// POST route to handle Secure Login
-app.post('/api/login', (req, res) => {
-    const { email, password, role } = req.body;
-
-    // 1. Find the user by their email and role
-    db.query("SELECT * FROM Users WHERE email = ? AND role = ?", [email, role], async (err, results) => {
-        if (err) return res.status(500).json({ error: 'Database error' });
-        
-        if (results.length === 0) {
-            return res.status(401).json({ error: 'Invalid credentials or role' });
-        }
-
-        const user = results[0];
-
-        // 2. THE BCRYPT SHIELD: Magically compare the typed password to the database hash
-        const passwordMatch = await bcrypt.compare(password, user.password);
-
-        if (!passwordMatch) {
-            return res.status(401).json({ error: 'Invalid password' });
-        }
-
-        // 3. Success! Send the user data back (but NEVER send the password back to the browser)
-        const safeUser = { id: user.id, name: user.name, email: user.email, role: user.role };
-        res.json({ message: 'Login successful', user: safeUser });
-    });
+app.post("/api/student/borrow", async (req, res) => {
+  const who = req.user.id;
+  check(
+    req.body.user_id === undefined || req.body.user_id === who,
+    403,
+    "Borrow for your account only.",
+  );
+  const result = await transaction(async (q) => {
+    await q("SELECT id FROM members WHERE id=? FOR UPDATE", [who]);
+    const active = await q(
+      "SELECT c.book FROM loans l JOIN copies c ON l.active_copy=c.id WHERE member=?",
+      [who],
+    );
+    const book = id(req.body.book_id);
+    check(
+      active.length < 5 && !active.some((x) => x.book === book),
+      409,
+      "Limit of five loans and one copy per title.",
+    );
+    const [copy] = await q(
+      "SELECT id FROM copies WHERE book=? AND retired=0 AND NOT EXISTS (SELECT 1 FROM loans WHERE active_copy=copies.id) LIMIT 1 FOR UPDATE",
+      [book],
+    );
+    check(copy, 409, "No copy available.");
+    await q(
+      "INSERT INTO loans(member,copy,due) VALUES (?,?,UTC_TIMESTAMP()+INTERVAL 14 DAY)",
+      [who, copy.id],
+    );
+    return { copy: copy.id };
+  });
+  res.status(201).json(result);
 });
-// GET route to fetch borrowed books for a specific student
-app.get('/api/my-books/:id', (req, res) => {
-    const userId = req.params.id; // Grabs the ID from the URL
-    
-    const query = `
-        SELECT b.title, b.author, b.image_url, t.due_date, t.copy_id
-        FROM Transactions t
-        JOIN Inventory i ON t.copy_id = i.copy_id
-        JOIN Books b ON i.book_id = b.book_id
-        WHERE t.user_id = ? AND t.return_date IS NULL
-    `;
-    
-    db.query(query, [userId], (err, results) => {
-        if (err) return res.status(500).send('Error fetching borrowed books');
-        res.json(results);
-    });
+const staff = (req, res, next) => {
+  check(
+    ["admin", "librarian"].includes(req.user.role),
+    403,
+    "Staff access required.",
+  );
+  next();
+};
+app.post("/api/transactions/return", staff, async (req, res) => {
+  const r = await query(
+    "UPDATE loans SET returned=UTC_TIMESTAMP() WHERE active_copy=?",
+    [string(req.body.copy_id, 40)],
+  );
+  check(r.affectedRows, 404, "No active loan.");
+  res.json({ ok: true });
 });
-// GET route: Librarian view of ALL currently borrowed books
-app.get('/api/admin/borrowed', (req, res) => {
-    const query = `
-        SELECT t.transaction_id, u.user_id, u.name as student_name, 
-               b.title, t.copy_id, t.due_date,
-               DATEDIFF(t.due_date, CURRENT_DATE) as days_left
-        FROM Transactions t
-        JOIN Users u ON t.user_id = u.user_id
-        JOIN Inventory i ON t.copy_id = i.copy_id
-        JOIN Books b ON i.book_id = b.book_id
-        WHERE t.return_date IS NULL
-        ORDER BY t.due_date ASC
-    `;
-    
-    db.query(query, (err, results) => {
-        if (err) return res.status(500).send('Error fetching active borrowings');
-        res.json(results);
-    });
+app.get("/api/reports/overdue", staff, async (req, res) =>
+  res.json(
+    await query(
+      loans + "WHERE returned IS NULL AND due<UTC_TIMESTAMP() ORDER BY due",
+    ),
+  ),
+);
+app.use("/api/admin", staff);
+app.get("/api/admin/borrowed", async (req, res) =>
+  res.json(await query(loans + "WHERE returned IS NULL ORDER BY due")),
+);
+app.post("/api/admin/notify", async (req, res) => {
+  await query("INSERT INTO messages(member,message) VALUES (?,?)", [
+    id(req.body.user_id),
+    string(req.body.message, 300),
+  ]);
+  res.json({ ok: true });
 });
-
-// POST route: Send a warning notification to a student
-app.post('/api/admin/notify', (req, res) => {
-    const { user_id, message } = req.body;
-    
-    const query = `INSERT INTO Notifications (user_id, message) VALUES (?, ?)`;
-    db.query(query, [user_id, message], (err) => {
-        if (err) return res.status(500).json({ error: 'Failed to send notification' });
-        res.json({ success: true, message: 'Warning notification sent to the student!' });
-    });
+app.get("/api/admin/inventory", async (req, res) =>
+  res.json(
+    await query(
+      "SELECT c.id,c.shelf,t.title,l.member FROM copies c JOIN titles t ON t.id=c.book LEFT JOIN loans l ON l.active_copy=c.id WHERE c.retired=0 ORDER BY t.title",
+    ),
+  ),
+);
+app.put("/api/admin/inventory/remove", async (req, res) => {
+  const r = await query(
+    "UPDATE copies SET retired=1 WHERE id=? AND retired=0 AND NOT EXISTS (SELECT 1 FROM loans WHERE active_copy=copies.id)",
+    [string(req.body.copy_id, 40)],
+  );
+  check(r.affectedRows, 409, "Copy unavailable or on loan.");
+  res.json({ ok: true });
 });
-// 2. GET INVENTORY: Fetch all physical copies for monitoring
-app.get('/api/admin/inventory', (req, res) => {
-    const query = `
-        SELECT i.copy_id, b.title, b.author, i.status, i.location_tag
-        FROM Inventory i
-        JOIN Books b ON i.book_id = b.book_id
-        WHERE i.status != 'Removed'
-        ORDER BY b.title ASC
-    `;
-    db.query(query, (err, results) => {
-        if (err) return res.status(500).send('Error fetching inventory');
-        res.json(results);
-    });
+app.post(["/api/admin/books", "/api/books/add"], staff, async (req, res) => {
+  const b = req.body;
+  await transaction(async (q) => {
+    const book = b.book_id
+      ? id(b.book_id)
+      : (
+          await q(
+            "INSERT INTO titles(title,author,subject,isbn) VALUES (?,?,?,?)",
+            [
+              string(b.title, 150),
+              string(b.author, 100),
+              string(b.subject, 60),
+              b.isbn ? string(b.isbn, 30) : null,
+            ],
+          )
+        ).insertId;
+    await q("INSERT INTO copies(id,book,shelf) VALUES (?,?,?)", [
+      string(b.copy_id, 40),
+      book,
+      string(b.location_tag, 50),
+    ]);
+  });
+  res.status(201).json({ ok: true });
 });
-
-// 3. REMOVE BOOK: Safely delete a book from circulation
-app.put('/api/admin/inventory/remove', (req, res) => {
-    const { copy_id } = req.body;
-    
-    // We update the status to 'Removed' rather than strictly deleting the row.
-    // This prevents database crashes if the book has historical transaction records!
-    const query = `UPDATE Inventory SET status = 'Removed' WHERE copy_id = ? AND status = 'Available'`;
-    
-    db.query(query, [copy_id], (err, result) => {
-        if (err) return res.status(500).json({ error: 'Database error' });
-        if (result.affectedRows === 0) {
-            return res.status(400).json({ error: 'Cannot remove book. It is currently issued to a student.' });
-        }
-        res.json({ message: `Success! Book ${copy_id} permanently removed.` });
-    });
+app.get("/api/admin/stats", async (req, res) =>
+  res.json(
+    (
+      await query(
+        "SELECT (SELECT COUNT(*) FROM copies WHERE retired=0) copies,(SELECT COUNT(*) FROM loans WHERE returned IS NULL) borrowed,(SELECT COUNT(*) FROM members) members",
+      )
+    )[0],
+  ),
+);
+app.get("/api/admin/vendors", async (req, res) =>
+  res.json(await query("SELECT * FROM vendors ORDER BY name")),
+);
+app.post("/api/admin/vendors", async (req, res) => {
+  await query("INSERT INTO vendors(name) VALUES (?)", [
+    string(req.body.name, 100),
+  ]);
+  res.json({ ok: true });
 });
-// POST route: Librarian adding a new user
-app.post('/api/admin/users/add', (req, res) => {
-    const { name, email, role, password } = req.body;
-
-    const query = `INSERT INTO Users (name, email, role, password) VALUES (?, ?, ?, ?)`;
-    db.query(query, [name, email, role, password], (err, result) => {
-        if (err) {
-            console.error(err);
-            return res.status(500).json({ error: 'Error adding user. Email might already exist.' });
-        }
-        res.json({ message: `Success! ${role} ${name} has been added.` });
-    });
+app.get("/api/admin/orders", async (req, res) =>
+  res.json(
+    await query(
+      "SELECT p.*,v.name FROM purchases p JOIN vendors v ON v.id=p.vendor ORDER BY p.id DESC",
+    ),
+  ),
+);
+app.post("/api/admin/orders", async (req, res) => {
+  const b = req.body;
+  check(id(b.quantity) <= 1000);
+  await query("INSERT INTO purchases(vendor,title,quantity) VALUES (?,?,?)", [
+    id(b.vendor_id),
+    string(b.book_title, 150),
+    id(b.quantity),
+  ]);
+  res.json({ ok: true });
 });
-// PUT route to handle Profile Updates
-app.put('/api/user/update', async (req, res) => {
-    const { id, email, password } = req.body;
-
-    // Make sure we have the required data
-    if (!id || !email) {
-        return res.status(400).json({ error: 'ID and email are required' });
-    }
-
-    try {
-        let sql = "UPDATE Users SET email = ?";
-        let params = [email];
-
-        // If the user typed a new password, encrypt it before saving!
-        if (password && password.trim() !== "") {
-            const hashedPassword = await bcrypt.hash(password, 10);
-            sql += ", password = ?";
-            params.push(hashedPassword);
-        }
-
-        // Target the specific user
-        sql += " WHERE id = ?";
-        params.push(id);
-
-        db.query(sql, params, (err, results) => {
-            if (err) {
-                // Check if they tried to change their email to one that already exists
-                if (err.code === 'ER_DUP_ENTRY') {
-                    return res.status(400).json({ error: 'That email is already registered.' });
-                }
-                console.error("Update Error:", err);
-                return res.status(500).json({ error: 'Database error' });
-            }
-            res.json({ message: 'Profile updated successfully' });
-        });
-    } catch (error) {
-        console.error("Encryption Error:", error);
-        res.status(500).json({ error: 'Server error during encryption' });
-    }
+app.put("/api/admin/orders/:id", async (req, res) => {
+  const r = await query(
+    "UPDATE purchases SET received=1 WHERE id=? AND received=0",
+    [id(req.params.id)],
+  );
+  check(r.affectedRows, 409, "Order unavailable.");
+  res.json({ ok: true });
 });
-// ==========================================
-// ADMIN & LIBRARIAN ROUTES
-// ==========================================
-
-// GET route to fetch all users (Librarian Directory)
-app.get('/api/users', (req, res) => {
-    db.query("SELECT id, name, email, role FROM Users ORDER BY role, name", (err, results) => {
-        if (err) {
-            console.error("Database Error:", err);
-            return res.status(500).json({ error: 'Database error' });
-        }
-        res.json(results);
-    });
+function admin(req, res, next) {
+  check(req.user.role === "admin", 403, "Administrator required.");
+  next();
+}
+app.get("/api/users", admin, async (req, res) =>
+  res.json(await query("SELECT id,name,email,role FROM members ORDER BY name")),
+);
+app.post("/api/admin/users/add", admin, async (req, res) => {
+  const b = req.body;
+  await query("INSERT INTO members(name,email,role,digest) VALUES (?,?,?,?)", [
+    string(b.name, 80),
+    email(b.email),
+    role(b.role),
+    await digest(b.password),
+  ]);
+  res.status(201).json({ ok: true });
 });
-
-// POST route to Manually Add a New Book
-app.post('/api/admin/books', (req, res) => {
-    const { title, author, subject, image_url, description } = req.body;
-    
-    // Default image if the librarian leaves it blank
-    const finalImage = image_url || 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?q=80&w=400&auto=format&fit=crop';
-
-    const sql = `INSERT INTO Books (title, author, subject, image_url, description) VALUES (?, ?, ?, ?, ?)`;
-    
-    db.query(sql, [title, author, subject, finalImage, description], (err, results) => {
-        if (err) {
-            console.error("Database Error:", err);
-            return res.status(500).json({ error: 'Failed to add book' });
-        }
-        res.json({ message: 'Book successfully added to the archive!' });
-    });
+app.put("/api/admin/user-role", admin, async (req, res) => {
+  const b = req.body;
+  await transaction(async (q) => {
+    const result = await q(
+      "UPDATE members SET role=? WHERE id=? AND role!='admin'",
+      [role(b.new_role), id(b.user_id)],
+    );
+    check(result.affectedRows, 403, "Protected or unknown account.");
+    await q("DELETE FROM sessions WHERE member=?", [b.user_id]);
+  });
+  res.json({ ok: true });
 });
-
-// GET Dashboard Statistics
-app.get('/api/admin/stats', (req, res) => {
-    const stats = {};
-    db.query("SELECT COUNT(*) as total FROM Books", (err, bRes) => {
-        if(!err) stats.books = bRes[0].total;
-        db.query("SELECT COUNT(*) as total FROM Users", (err, uRes) => {
-            if(!err) stats.users = uRes[0].total;
-            // Simulating active loans (15% of your total catalog) for the portfolio UI
-            stats.borrowed = Math.floor(stats.books * 0.15); 
-            res.json(stats);
-        });
-    });
-});
-
-// GET Vendor List
-app.get('/api/admin/vendors', (req, res) => {
-    db.query("SELECT * FROM Vendors", (err, results) => {
-        if(err) return res.status(500).json({error: 'DB error'});
-        res.json(results);
-    });
-});
-
-// POST a Purchase Order
-app.post('/api/admin/orders', (req, res) => {
-    const { vendor_id, book_title, quantity } = req.body;
-    db.query("INSERT INTO PurchaseOrders (vendor_id, book_title, quantity) VALUES (?, ?, ?)", 
-    [vendor_id, book_title, quantity], (err) => {
-        if(err) return res.status(500).json({error: 'Failed to place order'});
-        res.json({message: 'Purchase order securely dispatched to vendor!'});
-    });
-});
-
-// PUT Update User Role (The "Edit" Action)
-app.put('/api/admin/user-role', (req, res) => {
-    const { user_id, new_role } = req.body;
-    db.query("UPDATE Users SET role = ? WHERE id = ?", [new_role, user_id], (err) => {
-        if(err) return res.status(500).json({error: 'Failed to update user'});
-        res.json({message: 'User access level updated!'});
-    });
+app.use((err, req, res, next) => {
+  if (err.publicStatus)
+    return res.status(err.publicStatus).json({ error: err.message });
+  if (err.code === "ER_DUP_ENTRY")
+    return res
+      .status(409)
+      .json({ error: "That record already exists or is in use." });
+  if (
+    err.status === 400 ||
+    err.status === 413 ||
+    err.code === "ER_NO_REFERENCED_ROW_2"
+  )
+    return res.status(400).json({ error: "Invalid input." });
+  console.error("Library request failed", err.code || "configuration");
+  res.status(503).json({ error: "Library unavailable. Please try later." });
 });
 module.exports = app;
-if (require.main === module) app.listen(PORT, () => {
-    console.log(`🚀 Library Backend Server running on http://localhost:${PORT}`);
-});
+if (require.main === module) app.listen(process.env.PORT || 5001, "127.0.0.1");

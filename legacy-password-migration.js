@@ -1,3 +1,4 @@
+if(process.env.LEGACY_MIGRATION!=="confirm")throw Error("Legacy schema only. This script is not part of the current application.");
 require('dotenv').config();
 const mysql = require('mysql2/promise');
 const bcrypt = require('bcrypt');
@@ -28,7 +29,7 @@ async function secureDatabase() {
             }
         }
 
-        console.log("✅ Success! All passwords have been converted to unbreakable hashes.");
+        console.log("✅ Success! All passwords have been converted to bcrypt hashes.");
         process.exit();
 
     } catch (error) {
