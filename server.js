@@ -4,10 +4,11 @@ const express = require('express');
 const mysql = require('mysql2');
 
 const app = express();
+const catalogue = require('./catalogue');
 const cors = require('cors'); // Add this line
 app.use(cors());              // Add this line to unlock the door
 app.use(express.json());
-app.get('/', (req, res) => res.sendFile('public/index.html', {root: __dirname}));
+app.get('/', (req, res) => res.type('html').send(catalogue));
 app.use('/api', (req, res, next) => {
     if (!process.env.DB_PASSWORD) return res.status(503).json({error: 'Database unavailable in preview'});
     next();
