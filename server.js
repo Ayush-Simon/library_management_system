@@ -3,6 +3,7 @@ const express = require("express"),
   bcrypt = require("bcrypt"),
   crypto = require("node:crypto");
 const {
+  scope,
   configured,
   connect,
   examples,
@@ -68,7 +69,7 @@ app.get("/client.js", (_, res) =>
   res.type("js").send("(" + require("./client").toString() + ")()"),
 );
 app.use(express.json({ limit: "8kb" }));
-app.use("/api", async (req, res, next) => {
+app.use("/api", scope, async (req, res, next) => {
   if (req.method !== "GET") {
     check(
       req.is("application/json") &&
@@ -96,6 +97,7 @@ app.use("/api", async (req, res, next) => {
     return res.status(503).json({ error: "Database setup pending." });
   }
   await connect();
+  if (req.method === "GET" && req.path === "/books") return next();
   const token = (req.headers.cookie || "")
     .split(/;\s*/)
     .find((c) => c.startsWith(cookie + "="))
@@ -404,7 +406,11 @@ app.use((err, req, res, next) => {
     err.code === "ER_NO_REFERENCED_ROW_2"
   )
     return res.status(400).json({ error: "Invalid input." });
-  console.error("Library request failed", err.code || "configuration");
+  console.error(
+    "Library request failed",
+    err.code || "configuration",
+    err.message?.match(/max_[a-z_]+/i)?.[0] || "",
+  );
   res.status(503).json({ error: "Library unavailable. Please try later." });
 });
 module.exports = app;

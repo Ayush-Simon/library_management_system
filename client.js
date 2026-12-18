@@ -22,7 +22,7 @@ module.exports = function library() {
         })[c],
     );
   const date = (v) => new Date(v).toLocaleDateString();
-  async function api(path, data, method = "POST") {
+  async function api(path, data, method = "POST", retries = 1) {
     const res = await fetch(
       "/api/" + path,
       data
@@ -33,6 +33,10 @@ module.exports = function library() {
           }
         : {},
     );
+    if (!data && retries && res.status === 503) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      return api(path, data, method, retries - 1);
+    }
     const json = await res.json();
     if (!res.ok) throw Error(json.error || "Unable to complete request.");
     return json;

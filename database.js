@@ -31,9 +31,9 @@ const pool =
     user: DB_USER,
     password: DB_PASSWORD,
     database: DB_NAME,
-    connectionLimit: 2,
-    maxIdle: 1,
-    idleTimeout: 15000,
+    connectionLimit: 1,
+    maxIdle: 0,
+    idleTimeout: 2500,
     queueLimit: 20,
     connectTimeout: 5000,
     timezone: "Z",
@@ -58,11 +58,67 @@ const examples = [
   ["The Time Machine", "H. G. Wells", "Science fiction"],
   ["Walden", "Henry David Thoreau", "Nature"],
 ].map(([title, author, subject], i) => ({ id: i + 1, title, author, subject }));
-async function query(sql, args = [], db = pool) {
-  return (await db.execute(sql, args))[0];
+// Serverless instances can freeze before the pool idle timer fires.
+// Keep one connection for the request and close it as the response finishes.
+const requests = new (require("node:async_hooks").AsyncLocalStorage)();
+function scope(req, res, next) {
+  const context = {};
+  const close = () => {
+    context.closed = true;
+    if (context.connection) {
+      context.connection.destroy();
+      context.connection = null;
+    }
+  };
+  res.once("finish", close);
+  res.once("close", close);
+  requests.run(context, next);
+}
+async function useConnection() {
+  const ctx = requests.getStore();
+  if (!ctx) return acquire();
+  if (ctx.closed) throw Error("Response ended");
+  if (!ctx.connection) {
+    const db = await acquire();
+    if (ctx.closed) {
+      db.destroy();
+      throw Error("Response ended");
+    }
+    ctx.connection = db;
+  }
+  return ctx.connection;
+}
+// Only retry acquisition. No statement or transaction has run at this point.
+async function acquire() {
+  for (let i = 0; ; i++) {
+    try {
+      return await pool.getConnection();
+    } catch (error) {
+      if (
+        i >= 3 ||
+        ![
+          "ER_USER_LIMIT_REACHED",
+          "ER_CON_COUNT_ERROR",
+          "ER_TOO_MANY_USER_CONNECTIONS",
+        ].includes(error.code)
+      )
+        throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, 500 * 2 ** i + Math.random() * 200),
+      );
+    }
+  }
+}
+async function query(sql, args = [], db) {
+  const connection = db || (await useConnection());
+  try {
+    return (await connection.execute(sql, args))[0];
+  } finally {
+    if (!db && !requests.getStore()) connection.release();
+  }
 }
 async function transaction(fn) {
-  const db = await pool.getConnection();
+  const db = await useConnection();
   try {
     await db.beginTransaction();
     const result = await fn((sql, args = []) => query(sql, args, db));
@@ -72,7 +128,7 @@ async function transaction(fn) {
     await db.rollback();
     throw error;
   } finally {
-    db.release();
+    if (!requests.getStore()) db.release();
   }
 }
 async function initialize() {
@@ -90,7 +146,7 @@ async function initialize() {
   )
     throw Error("Missing initial administrator");
   for (const t of tables)
-    await pool.query("CREATE TABLE IF NOT EXISTS " + t + " ENGINE=InnoDB");
+    await query("CREATE TABLE IF NOT EXISTS " + t + " ENGINE=InnoDB");
   const hash = await bcrypt.hash(LIBRARY_ADMIN_PASSWORD, 12);
   try {
     await transaction(async (q) => {
@@ -128,4 +184,12 @@ async function connect() {
     });
   return ready;
 }
-module.exports = { pool, configured, connect, examples, query, transaction };
+module.exports = {
+  scope,
+  pool,
+  configured,
+  connect,
+  examples,
+  query,
+  transaction,
+};

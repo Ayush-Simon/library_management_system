@@ -29,7 +29,7 @@ Use a new empty MySQL 8+ database with InnoDB, TLS and permission to create tabl
 4. Restart or redeploy, visit the catalogue and sign in. The first API request creates the schema, administrator and five books. Change the password in **Account**, then remove the two bootstrap variables from the host and redeploy. Create accounts in **Members**.
 5. To import additional synthetic books, run `npm run seed -- 100` locally with the target database configured. The number selects the first rows in the CSV. Existing copy codes are skipped. Check available space before importing larger batches.
 
-[database.js](database.js) limits each application instance to two connections. Multiple serverless instances can still reach a shared hosting plan's connection limit. Use synthetic data for a public portfolio demo.
+[database.js](database.js) limits each application instance to one connection. Multiple serverless instances can still reach a shared hosting plan's connection limit. Use synthetic data for a public portfolio demo.
 
 ## Authorization and tests
 
