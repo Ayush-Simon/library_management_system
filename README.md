@@ -1,6 +1,6 @@
 # Stackroom · Library management system
 
-[Open the catalogue](https://library-management-system-ten-wine.vercel.app/)
+[Open the catalogue](https://stackroom-library.vercel.app/)
 
 Stackroom is a responsive library app built with Node.js, Express and MySQL. It tracks loans against individual physical copies, so two readers cannot check out the same copy at once.
 

@@ -1,0 +1,6 @@
+books_10000.csv
+legacy-*
+*.test.js
+seedDatabase.js
+generateBooks.js
+.env*
