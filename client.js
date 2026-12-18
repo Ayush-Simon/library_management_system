@@ -37,6 +37,11 @@ module.exports = function library() {
       await new Promise((resolve) => setTimeout(resolve, 1200));
       return api(path, data, method, retries - 1);
     }
+    if (res.status === 401 && user) {
+      user = null;
+      current = "Sign in";
+      await render();
+    }
     const json = await res.json();
     if (!res.ok) throw Error(json.error || "Unable to complete request.");
     return json;
@@ -226,9 +231,12 @@ module.exports = function library() {
   }
   async function render() {
     const v = ++version;
-    const state = await api("me");
-    user = state.user;
-    preview = state.preview;
+    if (user === undefined) {
+      const state = await api("me");
+      if (v !== version) return;
+      user = state.user || null;
+      preview = state.preview;
+    }
     const tabs = [
       "Catalogue",
       ...(user
@@ -277,7 +285,13 @@ module.exports = function library() {
         return;
       }
       await api(f.dataset.path, b, f.dataset.method);
+      if (f.dataset.path === "user/update") {
+        user = null;
+        current = "Sign in";
+        return "Saved. Sign in with your updated details.";
+      }
       if (f.dataset.path === "login") {
+        user = undefined;
         current = "Catalogue";
         return "Signed in.";
       }
@@ -306,6 +320,8 @@ module.exports = function library() {
       }
       if (a === "logout") {
         await api("logout", {});
+        user = null;
+        panel.replaceChildren();
         current = "Catalogue";
         return "Signed out.";
       }
