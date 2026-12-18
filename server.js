@@ -7,7 +7,7 @@ const app = express();
 const cors = require('cors'); // Add this line
 app.use(cors());              // Add this line to unlock the door
 app.use(express.json());
-app.get('/', (req, res) => res.sendFile('index.html', {root: __dirname}));
+app.get('/', (req, res) => res.sendFile('public/index.html', {root: __dirname}));
 app.use('/api', (req, res, next) => {
     if (!process.env.DB_PASSWORD) return res.status(503).json({error: 'Database unavailable in preview'});
     next();

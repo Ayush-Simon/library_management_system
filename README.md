@@ -4,7 +4,7 @@ A college library backend built with **Express, Node.js and MySQL**. Students ca
 
 ## Preview the catalogue
 
-Run `npm ci`, then `npm start` with Node.js 22. Open http://localhost:5001 and search for “Austen” or “science fiction”. The [catalogue](index.html) uses five sample books in the browser. It works independently of the database.
+Run `npm ci`, then `npm start` with Node.js 22. Open http://localhost:5001 and search for “Austen” or “science fiction”. The [catalogue](public/index.html) uses five sample books in the browser. It works independently of the database.
 
 ## How requests flow
 
